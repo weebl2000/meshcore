@@ -13,11 +13,4 @@ inline void sx126xResetAGC(SX126x* radio, bool rx_boost_gain) {
   // caller's current (user/flash) setting explicitly. Always reapply: the gain
   // may have been changed at runtime even when no build default is set.
   radio->setRxBoostedGainMode(rx_boost_gain);
-#ifdef SX126X_REGISTER_PATCH
-  // for improved RX with Heltec v4 — calibration may reset this
-  uint8_t r_data = 0;
-  radio->readRegister(0x8B5, &r_data, 1);
-  r_data |= 0x01;
-  radio->writeRegister(0x8B5, &r_data, 1);
-#endif
 }
