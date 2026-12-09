@@ -1,5 +1,4 @@
 #include "EnvironmentSensorManager.h"
-#include <helpers/ArduinoHelpers.h>
 
 #include <Wire.h>
 

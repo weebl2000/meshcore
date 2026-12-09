@@ -2,7 +2,6 @@
 #include "target.h"
 #include <Arduino.h>
 #include <helpers/CommonCLI.h>
-#include <helpers/ArduinoHelpers.h>
 
 #ifndef USER_BTN_PRESSED
 #define USER_BTN_PRESSED LOW

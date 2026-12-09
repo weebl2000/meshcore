@@ -66,8 +66,6 @@ struct PowerMgtConfig {
 
   // Runtime low voltage shutdown threshold (millivolts), 0=disabled
   uint16_t voltage_runtime;
-  // Watchdog timer timeout (ms), 0=disabled
-  uint32_t wdt_timeout_ms;
 };
 #endif
 
@@ -92,8 +90,6 @@ protected:
   bool configureVoltageWake(uint8_t ain_channel, uint8_t refsel);
   void pwrmgtWakeArmVbus();
   virtual void initiateShutdown(uint8_t reason);
-  void initWatchdog(uint32_t timeout_ms);
-  void feedWatchdog();
   void checkRuntimeVoltage();
 #endif
 

@@ -12,7 +12,6 @@
 #include <rom/rtc.h>
 #include <sys/time.h>
 #include <Wire.h>
-#include "driver/rtc_io.h"
 #include "driver/gpio.h"
 #include "soc/rtc.h"
 #include "esp_system.h"

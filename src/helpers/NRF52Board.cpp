@@ -148,7 +148,7 @@ const char* NRF52Board::getShutdownReasonString(uint8_t reason) {
 bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
   pwrmgtInit();
 
-  // Store config for runtime use (voltage monitoring, WDT)
+  // Store config for runtime voltage monitoring
   _power_config = config;
   _last_voltage_check_ms = 0;
   _low_voltage_count = 0;
@@ -156,21 +156,12 @@ bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
   // Read boot voltage
   boot_voltage_mv = getBattMilliVolts();
 
-  if (config->voltage_bootlock == 0) {
-    // Boot protection disabled, but still init WDT if configured
-    if (config->wdt_timeout_ms > 0) {
-      initWatchdog(config->wdt_timeout_ms);
-    }
-    return true;
-  }
+  if (config->voltage_bootlock == 0) return true;  // Protection disabled
 
   // Skip check if externally powered
   if (isExternalPowered()) {
     MESH_DEBUG_PRINTLN("PWRMGT: Boot check skipped (external power)");
     boot_voltage_mv = getBattMilliVolts();
-    if (config->wdt_timeout_ms > 0) {
-      initWatchdog(config->wdt_timeout_ms);
-    }
     return true;
   }
 
@@ -191,11 +182,6 @@ bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
       initiateShutdown(SHUTDOWN_REASON_BOOT_PROTECT);
       return false;  // Should never reach this
     }
-  }
-
-  // Boot voltage OK — start WDT if configured
-  if (config->wdt_timeout_ms > 0) {
-    initWatchdog(config->wdt_timeout_ms);
   }
 
   return true;
@@ -321,25 +307,6 @@ void NRF52Board::pwrmgtWakeArmVbus() {
 #define VOLTAGE_CHECK_INTERVAL_MS  30000
 #define LOW_VOLTAGE_COUNT_THRESHOLD  3
 
-void NRF52Board::initWatchdog(uint32_t timeout_ms) {
-  // Configure WDT via direct register access (same pattern as LPCOMP/POWER registers)
-  NRF_WDT->CONFIG = WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos;  // Keep running during WFE sleep
-  NRF_WDT->CRV = (uint32_t)((uint64_t)timeout_ms * 32768 / 1000);  // Timeout in 32.768kHz ticks
-  NRF_WDT->RREN = WDT_RREN_RR0_Enabled << WDT_RREN_RR0_Pos;  // Enable reload register 0
-  NRF_WDT->TASKS_START = 1;  // Start — cannot be stopped once started
-
-  // Initial feed
-  NRF_WDT->RR[0] = WDT_RR_RR_Reload;
-
-  MESH_DEBUG_PRINTLN("PWRMGT: WDT started (%lu ms)", (unsigned long)timeout_ms);
-}
-
-void NRF52Board::feedWatchdog() {
-  if (NRF_WDT->RUNSTATUS) {
-    NRF_WDT->RR[0] = WDT_RR_RR_Reload;
-  }
-}
-
 void NRF52Board::checkRuntimeVoltage() {
   if (_power_config == nullptr || _power_config->voltage_runtime == 0) return;
 
@@ -376,7 +343,6 @@ void NRF52Board::loop() {
   feedWatchdogTimer();
 #endif
 #ifdef NRF52_POWER_MANAGEMENT
-  feedWatchdog();
   checkRuntimeVoltage();
 #endif
 }
@@ -411,8 +377,8 @@ bool NRF52Board::isExternalPowered() {
 }
 
 void NRF52Board::sleep(uint32_t secs) {
-#ifdef NRF52_POWER_MANAGEMENT
-  feedWatchdog();
+#ifdef WATCHDOG_TIMER_SECONDS
+  feedWatchdogTimer();
 #endif
 
   // Clear FPU interrupt flags to avoid insomnia
