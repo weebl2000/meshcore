@@ -8,10 +8,31 @@ uint32_t _noinit_backup_magic __attribute__((section(".noinit")));
 
 #include <bluefruit.h>
 #include <nrf_soc.h>
+#include <nrf_wdt.h>
 
 #ifdef USE_CC310_HW_CRYPTO
 #include <Adafruit_nRFCrypto.h>
 #endif
+
+// Power Management global variables
+static uint32_t reset_reason = 0;     // Reset/Startup reason
+static uint8_t shutdown_reason = 0;   // Shutdown reason
+
+// Early constructor - runs before SystemInit() clears the registers
+// Priority 101 ensures this runs before SystemInit (102) and before
+// any C++ static constructors (default 65535)
+static void __attribute__((constructor(101))) nrf52_early_reset_capture() {
+  reset_reason = NRF_POWER->RESETREAS;
+  shutdown_reason = NRF_POWER->GPREGRET2;
+}
+
+uint32_t NRF52Board::getResetReason() const {
+  return reset_reason;
+}
+
+uint8_t NRF52Board::getShutdownReason() const {
+  return shutdown_reason;
+}
 
 static BLEDfu bledfu;
 
@@ -30,32 +51,44 @@ static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
 void NRF52Board::begin() {
   startup_reason = BD_STARTUP_NORMAL;
 
+  // init watchdog timer
+  #if defined(WATCHDOG_TIMER_SECONDS) && WATCHDOG_TIMER_SECONDS > 0
+  initWatchdogTimer(WATCHDOG_TIMER_SECONDS);
+  #endif
+
   #ifdef USE_CC310_HW_CRYPTO
     // CC310 TRNG is higher quality and environment-independent vs radio RSSI noise.
     nRFCrypto.begin();
   #endif
 }
 
+void NRF52Board::initWatchdogTimer(uint32_t timeout_seconds) {
+  
+  // convert seconds to 32.768 kHz ticks
+  uint32_t ticks = (uint32_t)timeout_seconds * 32768UL;
+
+  // init watchdog
+  nrf_wdt_behaviour_set(NRF_WDT, NRF_WDT_BEHAVIOUR_RUN_SLEEP); // keep counting while CPU idles, else a blocked loop task never trips it
+  nrf_wdt_reload_value_set(NRF_WDT, ticks);
+  nrf_wdt_reload_request_enable(NRF_WDT, NRF_WDT_RR0);
+
+  // start watchdog
+  nrf_wdt_task_trigger(NRF_WDT, NRF_WDT_TASK_START);
+
+  // initial feed
+  feedWatchdogTimer();
+
+}
+
+void NRF52Board::feedWatchdogTimer() {
+  nrf_wdt_reload_request_set(NRF_WDT, NRF_WDT_RR0);
+}
+
 #ifdef NRF52_POWER_MANAGEMENT
 #include "nrf.h"
 
-// Power Management global variables
-uint32_t g_nrf52_reset_reason = 0;     // Reset/Startup reason
-uint8_t g_nrf52_shutdown_reason = 0;   // Shutdown reason
-
-// Early constructor - runs before SystemInit() clears the registers
-// Priority 101 ensures this runs before SystemInit (102) and before
-// any C++ static constructors (default 65535)
-static void __attribute__((constructor(101))) nrf52_early_reset_capture() {
-  g_nrf52_reset_reason = NRF_POWER->RESETREAS;
-  g_nrf52_shutdown_reason = NRF_POWER->GPREGRET2;
-}
-
 void NRF52Board::pwrmgtInit() {
   if (pwrmgt_initialised) return;
-  // Copy early-captured register values
-  reset_reason = g_nrf52_reset_reason;
-  shutdown_reason = g_nrf52_shutdown_reason;
   boot_voltage_mv = 0;  // Will be set by checkBootVoltage()
 
   // Clear registers for next boot
@@ -115,7 +148,7 @@ const char* NRF52Board::getShutdownReasonString(uint8_t reason) {
 bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
   pwrmgtInit();
 
-  // Store config for runtime use (voltage monitoring, WDT)
+  // Store config for runtime voltage monitoring
   _power_config = config;
   _last_voltage_check_ms = 0;
   _low_voltage_count = 0;
@@ -123,21 +156,12 @@ bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
   // Read boot voltage
   boot_voltage_mv = getBattMilliVolts();
 
-  if (config->voltage_bootlock == 0) {
-    // Boot protection disabled, but still init WDT if configured
-    if (config->wdt_timeout_ms > 0) {
-      initWatchdog(config->wdt_timeout_ms);
-    }
-    return true;
-  }
+  if (config->voltage_bootlock == 0) return true;  // Protection disabled
 
   // Skip check if externally powered
   if (isExternalPowered()) {
     MESH_DEBUG_PRINTLN("PWRMGT: Boot check skipped (external power)");
     boot_voltage_mv = getBattMilliVolts();
-    if (config->wdt_timeout_ms > 0) {
-      initWatchdog(config->wdt_timeout_ms);
-    }
     return true;
   }
 
@@ -158,11 +182,6 @@ bool NRF52Board::checkBootVoltage(const PowerMgtConfig* config) {
       initiateShutdown(SHUTDOWN_REASON_BOOT_PROTECT);
       return false;  // Should never reach this
     }
-  }
-
-  // Boot voltage OK — start WDT if configured
-  if (config->wdt_timeout_ms > 0) {
-    initWatchdog(config->wdt_timeout_ms);
   }
 
   return true;
@@ -288,25 +307,6 @@ void NRF52Board::pwrmgtWakeArmVbus() {
 #define VOLTAGE_CHECK_INTERVAL_MS  30000
 #define LOW_VOLTAGE_COUNT_THRESHOLD  3
 
-void NRF52Board::initWatchdog(uint32_t timeout_ms) {
-  // Configure WDT via direct register access (same pattern as LPCOMP/POWER registers)
-  NRF_WDT->CONFIG = WDT_CONFIG_SLEEP_Run << WDT_CONFIG_SLEEP_Pos;  // Keep running during WFE sleep
-  NRF_WDT->CRV = (uint32_t)((uint64_t)timeout_ms * 32768 / 1000);  // Timeout in 32.768kHz ticks
-  NRF_WDT->RREN = WDT_RREN_RR0_Enabled << WDT_RREN_RR0_Pos;  // Enable reload register 0
-  NRF_WDT->TASKS_START = 1;  // Start — cannot be stopped once started
-
-  // Initial feed
-  NRF_WDT->RR[0] = WDT_RR_RR_Reload;
-
-  MESH_DEBUG_PRINTLN("PWRMGT: WDT started (%lu ms)", (unsigned long)timeout_ms);
-}
-
-void NRF52Board::feedWatchdog() {
-  if (NRF_WDT->RUNSTATUS) {
-    NRF_WDT->RR[0] = WDT_RR_RR_Reload;
-  }
-}
-
 void NRF52Board::checkRuntimeVoltage() {
   if (_power_config == nullptr || _power_config->voltage_runtime == 0) return;
 
@@ -339,8 +339,10 @@ void NRF52Board::checkRuntimeVoltage() {
 #endif
 
 void NRF52Board::loop() {
+#ifdef WATCHDOG_TIMER_SECONDS
+  feedWatchdogTimer();
+#endif
 #ifdef NRF52_POWER_MANAGEMENT
-  feedWatchdog();
   checkRuntimeVoltage();
 #endif
 }
@@ -375,8 +377,8 @@ bool NRF52Board::isExternalPowered() {
 }
 
 void NRF52Board::sleep(uint32_t secs) {
-#ifdef NRF52_POWER_MANAGEMENT
-  feedWatchdog();
+#ifdef WATCHDOG_TIMER_SECONDS
+  feedWatchdogTimer();
 #endif
 
   // Clear FPU interrupt flags to avoid insomnia
@@ -519,7 +521,26 @@ bool NRF52Board::getBootloaderVersion(char* out, size_t max_len) {
     return false;
 }
 
+static SoftwareTimer gdfu_reset_timer;
+static void gdfu_reset_cb(TimerHandle_t) { enterOTADfu(); }
+
 bool NRF52Board::startOTAUpdate(const char *id, char reply[]) {
+  // GDFU bootloader (https://github.com/jbrazio/gdfu-bootloader) receives firmware over an
+  // SX1262 GFSK radio link from a GDFU proxy (https://github.com/jbrazio/gdfu-proxy) instead
+  // of BLE. Its image ships a single OTA transport, so there is no BLE DFU to hand off to:
+  // the BLE DFU service below would never complete. Reboot straight into the bootloader,
+  // which then beacons over GFSK and waits for the proxy.
+  char bl_ver[32];
+  if (getBootloaderVersion(bl_ver, sizeof(bl_ver)) && strncmp(bl_ver, "gdfu-", 5) == 0) {
+    // Defer reset so the CLI reply can still go out.
+    gdfu_reset_timer.begin(2000, gdfu_reset_cb, NULL, false);
+    gdfu_reset_timer.start();
+    // Reply with the target_id the GDFU bootloader beacons (low 32 bits of the BLE MAC), so the
+    // user can pick this node out of the targets the GDFU client discovers.
+    sprintf(reply, "OK: 0x%08lx", (unsigned long)NRF_FICR->DEVICEADDR[0]);
+    return true;
+  }
+
   // Config the peripheral connection with maximum bandwidth
   // more SRAM required by SoftDevice
   // Note: All config***() function must be called before begin()
