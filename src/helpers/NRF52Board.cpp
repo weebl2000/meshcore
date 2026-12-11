@@ -347,9 +347,10 @@ void NRF52Board::loop() {
 #endif
 }
 
-void NRF52BoardDCDC::begin() {
-  NRF52Board::begin();
+void NRF52BoardDCDC::onBootComplete() {
+  NRF52Board::onBootComplete();
 
+  // Done here rather than in begin(): the SoftDevice only starts later, with BLE.
   // Enable DC/DC converter only when SoftDevice is managing the POWER peripheral.
   // Without SoftDevice, NRF_POWER->DCDCEN = 1 leaves the DC/DC permanently on,
   // which causes boot failures on some boards when running on battery alone.

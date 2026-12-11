@@ -369,6 +369,28 @@ static void loopDuringDisplayRefresh() {
 }
 #endif
 
+// Light sleep is only implemented for ESP32-S3 (see ESP32Board::enterLightSleep)
+#if defined(BLE_PIN_CODE) && defined(CONFIG_IDF_TARGET_ESP32S3) && defined(P_LORA_DIO_1) && !defined(ETHERNET_ENABLED)
+  #define COMPANION_LIGHT_SLEEP 1
+#endif
+
+#ifdef COMPANION_LIGHT_SLEEP
+// Actual GPS state: the saved gps_enabled pref can differ (one-off fix, hardware switch, no GPS detected)
+static bool isGpsRunning() {
+  const char* gps = sensors.getSettingByKey("gps");
+  if (gps == NULL || strcmp(gps, "1") != 0) return false;
+  LocationProvider* location = sensors.getLocationProvider();
+  return location == NULL || location->isHardwareEnabled();
+}
+
+static bool canLightSleep() {
+#ifdef ENABLE_WIFI_INTERFACE
+  if (wifi_enabled && wifi_ssid[0]) return false;   // light sleep would drop the WiFi link
+#endif
+  return !isGpsRunning() && !the_mesh.hasPendingWork();
+}
+#endif
+
 void loop() {
   board.loop();
   loopCore();
@@ -379,61 +401,6 @@ void loop() {
 
 #ifdef HAS_EXTERNAL_WATCHDOG
   external_watchdog.loop();
-#endif
-
-#if defined(BLE_PIN_CODE) && !defined(WIFI_SSID) && !defined(ETHERNET_ENABLED)
-  // Track phone connection state for disconnect sleep
-  if (bluetooth_interface.hasPendingConnection()) {
-    disconnectTime = 0;
-    lastSleepWake = 0;
-  } else if (bluetooth_interface.isEnabled() && disconnectTime == 0) {
-    disconnectTime = millis();
-    if (disconnectTime == 0) disconnectTime = 1;  // avoid 0 sentinel collision
-  }
-  // Short-sleep cycle when BLE is enabled but phone is disconnected
-  if (bluetooth_interface.isEnabled() && disconnectTime != 0
-      && !the_mesh.getNodePrefs()->gps_enabled
-      && the_mesh.millisHasNowPassed(disconnectTime + DISCONNECT_SLEEP_TIMEOUT_MS)
-      && !the_mesh.hasPendingWork()
-      && (lastSleepWake == 0 || the_mesh.millisHasNowPassed(lastSleepWake + RECONNECT_WINDOW_MS))) {
-#ifdef PIN_USER_BTN
-    board.enterLightSleep(SHORT_SLEEP_SECS, PIN_USER_BTN);
-#else
-    board.enterLightSleep(SHORT_SLEEP_SECS);
-#endif
-    // Restart BLE advertising after light sleep powers down the radio
-    bluetooth_interface.disable();
-    bluetooth_interface.enable();
-    lastSleepWake = millis();
-    if (lastSleepWake == 0) lastSleepWake = 1;
-  }
-
-  // Power saving when BLE is disabled
-  // Don't sleep if GPS is enabled - it needs continuous operation to maintain fix
-  // Note: Disabling BLE via UI actually turns off the radio to save power
-  if (!bluetooth_interface.isEnabled() && !the_mesh.getNodePrefs()->gps_enabled) {
-    // Check for pending work and update activity timer
-    if (the_mesh.hasPendingWork()) {
-      lastActive = millis();
-      if (nextSleepInSecs < 10) {
-        nextSleepInSecs += 5; // Extend work time by 5s if still busy
-      }
-    }
-
-    // Only sleep if enough time has passed since last activity
-    if (the_mesh.millisHasNowPassed(lastActive + (nextSleepInSecs * 1000))) {
-#ifdef PIN_USER_BTN
-      // Sleep for 30 minutes, wake on LoRa packet, timer, or button press
-      board.enterLightSleep(1800, PIN_USER_BTN);
-#else
-      // Sleep for 30 minutes, wake on LoRa packet or timer
-      board.enterLightSleep(1800);
-#endif
-      // Just woke up - reset timers
-      lastActive = millis();
-      nextSleepInSecs = WORK_TIME_SECS; // Stay awake for 5s after wake
-    }
-  }
 #endif
 
   // nrf52 companion: event-driven idle sleep whenever there's no pending work
@@ -470,6 +437,62 @@ void loop() {
         WiFi.reconnect();
     #endif
       last_wifi_reconnect_attempt = millis();
+    }
+  }
+#endif
+
+#ifdef COMPANION_LIGHT_SLEEP
+  // Track phone connection state for disconnect sleep
+  if (bluetooth_interface.hasPendingConnection()) {
+    disconnectTime = 0;
+    lastSleepWake = 0;
+  } else if (bluetooth_interface.isEnabled() && disconnectTime == 0) {
+    disconnectTime = millis();
+    if (disconnectTime == 0) disconnectTime = 1;  // avoid 0 sentinel collision
+  }
+  // Short-sleep cycle when BLE is enabled but phone is disconnected
+  if (bluetooth_interface.isEnabled() && disconnectTime != 0
+      && the_mesh.millisHasNowPassed(disconnectTime + DISCONNECT_SLEEP_TIMEOUT_MS)
+      && (lastSleepWake == 0 || the_mesh.millisHasNowPassed(lastSleepWake + RECONNECT_WINDOW_MS))
+      && canLightSleep()) {
+#ifdef PIN_USER_BTN
+    bool slept = board.enterLightSleep(SHORT_SLEEP_SECS, PIN_USER_BTN);
+#else
+    bool slept = board.enterLightSleep(SHORT_SLEEP_SECS);
+#endif
+    if (slept) {
+      // Restart BLE advertising after light sleep powers down the radio
+      bluetooth_interface.disable();
+      bluetooth_interface.enable();
+    }
+    lastSleepWake = millis();
+    if (lastSleepWake == 0) lastSleepWake = 1;
+  }
+
+  // Power saving when BLE is disabled
+  // Don't sleep if GPS is running - it needs continuous operation to maintain fix
+  // Note: Disabling BLE via UI actually turns off the radio to save power
+  if (!bluetooth_interface.isEnabled() && !isGpsRunning()) {
+    // Check for pending work and update activity timer
+    if (the_mesh.hasPendingWork()) {
+      lastActive = millis();
+      if (nextSleepInSecs < 10) {
+        nextSleepInSecs += 5; // Extend work time by 5s if still busy
+      }
+    }
+
+    // Only sleep if enough time has passed since last activity
+    if (the_mesh.millisHasNowPassed(lastActive + (nextSleepInSecs * 1000)) && canLightSleep()) {
+#ifdef PIN_USER_BTN
+      // Sleep for 30 minutes, wake on LoRa packet, timer, or button press
+      board.enterLightSleep(1800, PIN_USER_BTN);
+#else
+      // Sleep for 30 minutes, wake on LoRa packet or timer
+      board.enterLightSleep(1800);
+#endif
+      // Just woke up - reset timers
+      lastActive = millis();
+      nextSleepInSecs = WORK_TIME_SECS; // Stay awake for 5s after wake
     }
   }
 #endif
