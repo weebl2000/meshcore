@@ -108,7 +108,6 @@ public:
   virtual bool getBootloaderVersion(char* version, size_t max_len) override;
   virtual bool startOTAUpdate(const char *id, char reply[]) override;
   virtual void sleep(uint32_t secs) override;
-  void enterLightSleep(uint32_t secs, int pin_wake_btn = -1) { sleep(secs); }
   virtual void loop() override;
   bool isExternalPowered() override;
   void initWatchdogTimer(uint32_t timeout_seconds);

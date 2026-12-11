@@ -67,7 +67,17 @@ public:
     return raw / 4;
   }
 
-  void enterLightSleep(uint32_t secs, int pin_wake_btn = -1) {
+  virtual void powerOff() override;
+  void enterDeepSleep(uint32_t secs);
+
+#ifdef P_LORA_DIO_1
+  uint32_t getIRQGpio() override {
+    return P_LORA_DIO_1; // default for SX1262
+  }
+#endif
+
+  // Returns false if light sleep is not supported on this board
+  bool enterLightSleep(uint32_t secs, int pin_wake_btn = -1) {
 #if defined(CONFIG_IDF_TARGET_ESP32S3) && defined(P_LORA_DIO_1) // Supported ESP32 variants
     if (rtc_gpio_is_valid_gpio((gpio_num_t)P_LORA_DIO_1)) { // Only enter sleep mode if P_LORA_DIO_1 is RTC pin
       esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
@@ -85,18 +95,11 @@ public:
       }
 
       esp_light_sleep_start(); // CPU enters light sleep
+      return true;
     }
 #endif
+    return false;
   }
-
-  virtual void powerOff() override;
-  void enterDeepSleep(uint32_t secs);
-
-#ifdef P_LORA_DIO_1
-  uint32_t getIRQGpio() override {
-    return P_LORA_DIO_1; // default for SX1262
-  }
-#endif
 
   void sleep(uint32_t secs) override {
     // Skip if not allow to sleep
