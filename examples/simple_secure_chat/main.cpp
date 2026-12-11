@@ -42,10 +42,10 @@
 
 #include <helpers/BaseChatMesh.h>
 
-#define SEND_TIMEOUT_BASE_MILLIS          500
-#define FLOOD_SEND_TIMEOUT_FACTOR         16.0f
-#define DIRECT_SEND_PERHOP_FACTOR         6.0f
-#define DIRECT_SEND_PERHOP_EXTRA_MILLIS   250
+#define SEND_TIMEOUT_BASE_MILLIS          1000
+#define FLOOD_SEND_TIMEOUT_FACTOR         32.0f
+#define DIRECT_SEND_PERHOP_FACTOR         10.0f
+#define DIRECT_SEND_PERHOP_EXTRA_MILLIS   500
 
 #define  PUBLIC_GROUP_PSK  "izOH6cXN6mrJ5e26oRXNcg=="
 
@@ -187,6 +187,9 @@ class MyMesh : public BaseChatMesh, ContactVisitor {
 protected:
   float getAirtimeBudgetFactor() const override {
     return _prefs.airtime_factor;
+  }
+  uint32_t estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr=0) const override {
+    return estimateLoRaAirtimeFor(len_bytes, LORA_SF, LORA_BW, tx_cr != 0 ? tx_cr : LORA_CR);
   }
 
   int calcRxDelay(float score, uint32_t air_time) const override {
@@ -589,6 +592,7 @@ void setup() {
 #endif
 
   radio_driver.setParams(the_mesh.getFreqPref(), LORA_BW, LORA_SF, LORA_CR);
+  the_mesh.setDefaultCR(LORA_CR);
   radio_driver.setTxPower(the_mesh.getTxPowerPref());
 
   the_mesh.showWelcome();

@@ -110,6 +110,9 @@ public:
 
 protected:
   float getAirtimeBudgetFactor() const override;
+#ifndef DISABLE_CR_AIRTIME_ESTIMATE
+  uint32_t estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr=0) const override;
+#endif
   int getInterferenceThreshold() const override;
   bool getCADEnabled() const override;
   int getAGCResetInterval() const override {
