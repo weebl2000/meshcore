@@ -24,13 +24,20 @@
 #define CONTACT_FLAG_AEAD    0x80   // bit 7 of ContactInfo.flags (bit 0 = favourite, bits 1-3 = telemetry perms)
 #define FEAT1_AEAD_SUPPORT   0x0001 // bit 0 of feat1 uint16_t
 
-// AEAD nonce persistence
-#define NONCE_PERSIST_INTERVAL  50   // persist every N messages per peer
-#define NONCE_BOOT_BUMP         50   // add this on load after dirty boot (must be >= PERSIST_INTERVAL)
+// Nonce and session key records are matched to a peer on this many bytes of its public key.
+// NOTE: must be too long to brute-force. With a 4 byte prefix, anyone could generate a key that
+//   collides with another peer's and then share (overwrite) that peer's session key and nonce records.
+#define PEER_KEY_PREFIX_SIZE    8
+
+// AEAD nonce persistence: flash holds a per-peer 'ceiling'. A nonce is only used if it's <= the ceiling in
+// flash, and every boot starts counting from that ceiling, so no reset (of any kind) can reuse a nonce.
+#define NONCE_RESERVE           64   // nonces reserved per flash write (and at most this many skipped per boot)
+#define NONCE_MAX_ORPHANS       64   // nonce records kept for peers we've since forgotten (the secret is the same if they return)
 
 // Session key negotiation (Phase 2)
-#define REQ_TYPE_SESSION_KEY_INIT   0x08
-#define RESP_TYPE_SESSION_KEY_ACCEPT 0x08  // response type byte in PAYLOAD_TYPE_RESPONSE
+// NOTE: kept clear of the sequential REQ_TYPE_* values the firmwares define themselves (0x08 is REQ_TYPE_SUBSCRIBE)
+#define REQ_TYPE_SESSION_KEY_INIT   0x80
+#define RESP_TYPE_SESSION_KEY_ACCEPT 0x80  // response type byte in PAYLOAD_TYPE_RESPONSE
 
 #define NONCE_REKEY_THRESHOLD       60000  // start renegotiation when nonce exceeds this
 #define NONCE_INITIAL_MIN           1000   // min random nonce seed for new contacts
@@ -41,8 +48,8 @@
 #ifndef MAX_SESSION_KEYS_FLASH
   #define MAX_SESSION_KEYS_FLASH     48     // max entries in flash file
 #endif
-#define SESSION_KEY_RECORD_SIZE    71     // max bytes per record (with prev_key)
-#define SESSION_KEY_RECORD_MIN_SIZE 39   // min bytes per record: [pub_prefix:4][flags:1][nonce:2][key:32]
+#define SESSION_KEY_RECORD_MIN_SIZE (PEER_KEY_PREFIX_SIZE + 3 + SESSION_KEY_SIZE)   // [pub_prefix:8][flags:1][nonce:2][key:32]
+#define SESSION_KEY_RECORD_SIZE    (SESSION_KEY_RECORD_MIN_SIZE + SESSION_KEY_SIZE)  // max bytes per record (with prev_key)
 #define SESSION_FLAG_PREV_VALID   0x01   // prev_session_key is valid for dual-decode
 #define SESSION_KEY_STALE_THRESHOLD 50     // sends without recv before fallback to static ECDH
 #define SESSION_KEY_ECB_THRESHOLD  100    // sends without recv before fallback to ECB

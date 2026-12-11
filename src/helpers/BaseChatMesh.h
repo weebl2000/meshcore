@@ -75,9 +75,8 @@ class BaseChatMesh : public mesh::Mesh {
   uint8_t temp_buf[MAX_TRANS_UNIT];
   ConnectionInfo connections[MAX_CONNECTIONS];
 
-  // Nonce persistence state (parallel to contacts[])
-  uint16_t nonce_at_last_persist[MAX_CONTACTS];
-  bool nonce_dirty;
+  // Nonce persistence state (parallel to contacts[]): highest nonce covered by what's in flash
+  uint16_t nonce_ceiling[MAX_CONTACTS+MAX_ANON_CONTACTS];
 
   // Session key pool (Phase 2)
   SessionKeyPool session_keys;
@@ -100,8 +99,7 @@ protected:
     txt_send_timeout = 0;
     _pendingLoopback = NULL;
     memset(connections, 0, sizeof(connections));
-    memset(nonce_at_last_persist, 0, sizeof(nonce_at_last_persist));
-    nonce_dirty = false;
+    memset(nonce_ceiling, 0, sizeof(nonce_ceiling));
     session_keys_dirty = false;
     _pending_rekey_idx = -1;
   }
@@ -148,40 +146,37 @@ protected:
   virtual bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], int len) { return false; }
 
   // AEAD nonce persistence helpers
-  uint16_t nextAeadNonceFor(const ContactInfo& contact);  // wraps nextAeadNonce() with dirty-check
+  uint16_t nextAeadNonceFor(const ContactInfo& contact);  // returns 0 (ie. use ECB) if peer has no AEAD, or nonces are exhausted
   bool applyLoadedNonce(const uint8_t* pub_key_prefix, uint16_t nonce);
-  void finalizeNonceLoad(bool needs_bump);
   bool getNonceEntry(int idx, uint8_t* pub_key_prefix, uint16_t* nonce);
-  bool isNonceDirty() const { return nonce_dirty; }
-  void clearNonceDirty() {
-    for (int i = 0; i < num_contacts; i++) nonce_at_last_persist[i] = contacts[i].aead_nonce;
-    nonce_dirty = false;
-  }
+  bool hasNonceEntry(const uint8_t* pub_key_prefix) const;
+  void seedNonceFor(int idx);   // for a contact that was just added
+  virtual bool loadNonceFromFlash(const uint8_t* pub_key_prefix, uint16_t* nonce) { return false; }  // record of a contact we had before?
+  virtual bool persistNonces() { return false; }   // write getNonceEntry() values to flash. Without it, AEAD is never used for sending
 
   // Session key support (Phase 2 — initiator)
   virtual void onSessionKeysUpdated() { session_keys_dirty = true; }  // called when session key pool changes; override to persist
-  virtual bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix,
-      uint8_t* flags, uint16_t* nonce, uint8_t* session_key, uint8_t* prev_session_key) { return false; }
-  virtual void mergeAndSaveSessionKeys() {}  // merge RAM + flash, write back
+  virtual bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix, uint8_t* rec) { return false; }  // rec: SESSION_KEY_RECORD_SIZE
+  virtual bool mergeAndSaveSessionKeys() { return false; }  // merge RAM + flash, write back
 
   // Wrappers that add flash fallback on cache miss
   SessionKeyEntry* findSessionKey(const uint8_t* pub_key);
   SessionKeyEntry* allocateSessionKey(const uint8_t* pub_key);
   void removeSessionKey(const uint8_t* pub_key);
+  SessionKeyEntry* usableSessionKey(const ContactInfo& contact, bool reserve);
 
   const uint8_t* getEncryptionKeyFor(const ContactInfo& contact);
   uint16_t getEncryptionNonceFor(const ContactInfo& contact);
   bool shouldInitiateSessionKey(const ContactInfo& contact);
   bool initiateSessionKeyNegotiation(const ContactInfo& contact);
   bool handleSessionKeyResponse(ContactInfo& contact, const uint8_t* data, uint8_t len);
-  uint8_t handleIncomingSessionKeyInit(ContactInfo& from, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf);
+  uint8_t handleIncomingSessionKeyInit(ContactInfo& from, uint32_t sender_timestamp, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf);
   void checkSessionKeyTimeouts();
+  void onSessionKeyAcked(const ContactInfo& contact);
 
   // Session key persistence helpers (for subclass to call)
-  bool applyLoadedSessionKey(const uint8_t* pub_key_prefix, uint8_t flags, uint16_t nonce,
-                             const uint8_t* session_key, const uint8_t* prev_session_key);
-  bool getSessionKeyEntry(int idx, uint8_t* pub_key_prefix, uint8_t* flags, uint16_t* nonce,
-                          uint8_t* session_key, uint8_t* prev_session_key);
+  bool applyLoadedSessionKey(const uint8_t* rec) { return session_keys.applyRecord(rec); }
+  int getSessionKeyRecord(int idx, uint8_t* rec) { return session_keys.encodeRecord(idx, rec); }
   int getSessionKeyCount() const { return session_keys.getCount(); }
   bool isSessionKeysDirty() const { return session_keys_dirty; }
   void clearSessionKeysDirty() { session_keys_dirty = false; }
