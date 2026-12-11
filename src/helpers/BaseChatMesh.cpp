@@ -419,6 +419,7 @@ void BaseChatMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender
     uint8_t reply_len = 0;
     bool use_static_secret = false;
 
+#ifndef DISABLE_SESSION_KEYS
     // Intercept session key INIT before subclass onContactRequest
     if (len >= 5 + PUB_KEY_SIZE && data[4] == REQ_TYPE_SESSION_KEY_INIT) {
       memcpy(temp_buf, &sender_timestamp, 4);
@@ -429,6 +430,7 @@ void BaseChatMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender
         use_static_secret = true;  // ACCEPT must use static secret (initiator doesn't have session key yet)
       }
     }
+#endif
     if (reply_len == 0) {
       reply_len = onContactRequest(from, sender_timestamp, &data[4], len - 4, temp_buf);
     }
@@ -1181,6 +1183,7 @@ void BaseChatMesh::loop() {
     _pendingLoopback = NULL;
   }
 
+#ifndef DISABLE_SESSION_KEYS
   checkSessionKeyTimeouts();
 
   // Process deferred session key negotiation (set by getEncryptionNonceFor)
@@ -1189,6 +1192,7 @@ void BaseChatMesh::loop() {
     _pending_rekey_idx = -1;
     initiateSessionKeyNegotiation(contacts[idx]);
   }
+#endif
 }
 
 // --- Session key flash-backed wrappers ---

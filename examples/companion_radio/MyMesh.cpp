@@ -282,9 +282,11 @@ float MyMesh::getAirtimeBudgetFactor() const {
   return _prefs.airtime_factor;
 }
 
+#ifndef DISABLE_CR_AIRTIME_ESTIMATE   // without it: the radio driver's estimate, at the configured CR
 uint32_t MyMesh::estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr) const {
   return estimateLoRaAirtimeFor(len_bytes, _prefs.sf, _prefs.bw, tx_cr != 0 ? tx_cr : _prefs.cr);
 }
+#endif
 
 int MyMesh::getInterferenceThreshold() const {
   return _prefs.interference_threshold;
