@@ -172,16 +172,13 @@ protected:
   bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) override { return getChannel(channel_idx, ch); }
   bool onNonceLoaded(const uint8_t* pub_key_prefix, uint16_t nonce) override { return applyLoadedNonce(pub_key_prefix, nonce); }
   bool getNonceForSave(int idx, uint8_t* pub_key_prefix, uint16_t* nonce) override { return getNonceEntry(idx, pub_key_prefix, nonce); }
-  bool onSessionKeyLoaded(const uint8_t* pub_key_prefix, uint8_t flags, uint16_t nonce,
-                           const uint8_t* session_key, const uint8_t* prev_session_key) override {
-    return applyLoadedSessionKey(pub_key_prefix, flags, nonce, session_key, prev_session_key);
-  }
-  bool getSessionKeyForSave(int idx, uint8_t* pub_key_prefix, uint8_t* flags, uint16_t* nonce,
-                              uint8_t* session_key, uint8_t* prev_session_key) override {
-    return getSessionKeyEntry(idx, pub_key_prefix, flags, nonce, session_key, prev_session_key);
-  }
+  bool isNonceInRAM(const uint8_t* pub_key_prefix) override { return hasNonceEntry(pub_key_prefix); }
+#ifndef DISABLE_SESSION_KEYS
+  bool onSessionKeyLoaded(const uint8_t* rec) override { return applyLoadedSessionKey(rec); }
+  int getSessionKeyForSave(int idx, uint8_t* rec) override { return getSessionKeyRecord(idx, rec); }
   bool isSessionKeyInRAM(const uint8_t* pub_key_prefix) override;
   bool isSessionKeyRemoved(const uint8_t* pub_key_prefix) override;
+#endif
 
   void clearPendingReqs() {
     pending_login = pending_status = pending_telemetry = pending_discovery = pending_req = 0;
@@ -228,22 +225,30 @@ private:
   // helpers, short-cuts
   void saveChannels() { _store->saveChannels(this); }
   void saveContacts();
-  void saveNonces() { if (_store->saveNonces(this)) clearNonceDirty(); }
+  bool persistNonces() override { return _store->saveNonces(this); }
+  bool loadNonceFromFlash(const uint8_t* pub_key_prefix, uint16_t* nonce) override {
+    // during begin() loadNonces() does this for all contacts in one pass
+    return _nonces_loaded && _store->loadNonceByPrefix(pub_key_prefix, nonce);
+  }
 #ifdef DISABLE_SESSION_KEYS
-  void saveSessionKeys() { }
+  bool saveSessionKeys() { return true; }
 #else
-  void saveSessionKeys() { if (_store->saveSessionKeys(this)) { clearSessionKeysDirty(); clearSessionKeysRemoved(); } }
+  bool saveSessionKeys() {
+    if (!_store->saveSessionKeys(this)) return false;
+    clearSessionKeysDirty();
+    clearSessionKeysRemoved();
+    return true;
+  }
 #endif
   void onSessionKeysUpdated() override { saveSessionKeys(); }
 
   // Flash-backed session key overrides
 #ifndef DISABLE_SESSION_KEYS
-  bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix,
-      uint8_t* flags, uint16_t* nonce, uint8_t* session_key, uint8_t* prev_session_key) override {
-    return _store->loadSessionKeyByPrefix(pub_key_prefix, flags, nonce, session_key, prev_session_key);
+  bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix, uint8_t* rec) override {
+    return _store->loadSessionKeyByPrefix(pub_key_prefix, rec);
   }
 #endif
-  void mergeAndSaveSessionKeys() override { saveSessionKeys(); }
+  bool mergeAndSaveSessionKeys() override { return saveSessionKeys(); }
 
   DataStore* _store;
   NodePrefs _prefs;
@@ -267,7 +272,8 @@ private:
   uint8_t *sign_data;
   uint32_t sign_data_len;
   unsigned long dirty_contacts_expiry;
-  unsigned long next_nonce_persist;
+  unsigned long next_sess_keys_persist;
+  bool _nonces_loaded;
 
   TransportKey send_scope;
 

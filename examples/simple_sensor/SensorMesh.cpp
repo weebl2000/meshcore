@@ -687,13 +687,7 @@ uint16_t SensorMesh::getPeerNextAeadNonce(int peer_idx) {
 
 void SensorMesh::onPeerAeadDetected(int peer_idx) {
   auto* c = acl.resolveClient(peer_idx, matching_peer_indexes);
-  if (c && !(c->flags & CONTACT_FLAG_AEAD)) {
-    c->flags |= CONTACT_FLAG_AEAD;
-    if (c->aead_nonce == 0) {  // no persisted nonce — seed from RNG to avoid deterministic start
-      getRNG()->random((uint8_t*)&c->aead_nonce, sizeof(c->aead_nonce));
-      if (c->aead_nonce == 0) c->aead_nonce = 1;
-    }
-  }
+  if (c) c->flags |= CONTACT_FLAG_AEAD;   // NOTE: nonce was seeded by putClient() / loadNonces()
 }
 
 const uint8_t* SensorMesh::getPeerSessionKey(int peer_idx) {
@@ -748,7 +742,7 @@ void SensorMesh::onPeerDataRecv(mesh::Packet* packet, uint8_t type, int sender_i
       if (data[4] == REQ_TYPE_SESSION_KEY_INIT && len >= 37) {  // 4 (timestamp) + 1 (type) + 32 (ephemeral pub)
         memcpy(reply_data, &timestamp, 4);
         reply_data[4] = RESP_TYPE_SESSION_KEY_ACCEPT;
-        int n = acl.handleSessionKeyInit(from, &data[5], &reply_data[5], getRNG());
+        int n = acl.handleSessionKeyInit(from, timestamp, &data[5], &reply_data[5], getRNG());
         reply_len = (n > 0) ? 5 + n : 0;
         use_static_secret = true;  // ACCEPT must use static secret (initiator doesn't have session key yet)
       } else {
@@ -941,7 +935,7 @@ SensorMesh::SensorMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::Millise
 {
   next_local_advert = next_flood_advert = 0;
   dirty_contacts_expiry = 0;
-  next_nonce_persist = 0;
+  next_sess_keys_persist = 0;
   last_read_time = 0;
   num_alert_tasks = 0;
   set_radio_at = revert_radio_at = 0;
@@ -989,10 +983,7 @@ void SensorMesh::begin(FILESYSTEM* fs) {
   acl.setRNG(getRNG());
   acl.loadNonces();
   acl.loadSessionKeys();
-  bool dirty_reset = wasDirtyReset(board);
-  acl.finalizeNonceLoad(dirty_reset);
-  if (dirty_reset) acl.saveNonces();  // persist bumped nonces immediately
-  next_nonce_persist = futureMillis(60000);
+  next_sess_keys_persist = futureMillis(60000);
 
   region_map.load(_fs);
 
@@ -1280,10 +1271,9 @@ void SensorMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 
-  // persist dirty AEAD nonces
-  if (next_nonce_persist && millisHasNowPassed(next_nonce_persist)) {
-    if (acl.isNonceDirty()) { acl.saveNonces(); }
+  // persist session key removals (nonces are written as they are reserved, see NONCE_RESERVE)
+  if (next_sess_keys_persist && millisHasNowPassed(next_sess_keys_persist)) {
     if (acl.isSessionKeysDirty()) { acl.saveSessionKeys(); }
-    next_nonce_persist = futureMillis(60000);
+    next_sess_keys_persist = futureMillis(60000);
   }
 }
