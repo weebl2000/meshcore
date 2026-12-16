@@ -15,9 +15,9 @@ bool Mesh::allowPacketForward(const mesh::Packet* packet) {
   return false;  // by default, Transport NOT enabled
 }
 uint32_t Mesh::getRetransmitDelay(const mesh::Packet* packet) { 
-  uint32_t t = (_radio->getEstAirtimeFor(packet->getRawLength()) * 52 / 50) / 2;
+  uint32_t tx_airtime_ms = (estimateTxAirtimeFor(packet->getRawLength(), packet->_tx_cr) * 52 / 50) / 2;
 
-  return _rng->nextInt(0, 5)*t;
+  return _rng->nextInt(0, 5) * tx_airtime_ms;
 }
 uint32_t Mesh::getDirectRetransmitDelay(const Packet* packet) {
   return 0;  // by default, no delay
@@ -27,7 +27,7 @@ uint8_t Mesh::getExtraAckTransmitCount() const {
 }
 
 uint32_t Mesh::getCADFailRetryDelay() const {
-  return 120 + _rng->nextInt(0, 241);   // continuous 120..360ms, so nearby nodes don't retry in lock-step
+  return _rng->nextInt(50, 501);
 }
 
 int Mesh::searchPeersByHash(const uint8_t* hash) {
@@ -176,13 +176,12 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
                 const uint8_t* prev_key = getPeerPrevSessionKey(j);
                 if (prev_key) {
                   len = Utils::aeadDecrypt(prev_key, data, macAndData, macAndDataLen, assoc, 3, dest_hash, src_hash);
-                  if (len > 0) {
-                    decoded_session = true;
-                    decoded_aead = true;
-                  }
+                  // NOTE: a decode with the old key must NOT confirm the new one (that drops the old key
+                  //   while the peer is still using it), so decoded_session stays false here.
+                  if (len > 0) decoded_aead = true;
                 }
               }
-              if (!decoded_session) {
+              if (len <= 0) {
                 // Session key failed — try static ECDH, then ECB
                 len = Utils::aeadDecrypt(secret, data, macAndData, macAndDataLen, assoc, 3, dest_hash, src_hash);
                 if (len > 0) {
@@ -233,7 +232,7 @@ DispatcherAction Mesh::onRecvPacket(Packet* pkt) {
                   }
                 }
               } else {
-                onPeerDataRecv(pkt, pkt->getPayloadType(), j, getPeerEncryptionKey(j, secret), data, len);
+                onPeerDataRecv(pkt, pkt->getPayloadType(), j, secret, data, len);
               }
               found = true;
               break;
@@ -806,6 +805,9 @@ void Mesh::sendDirect(Packet* packet, const uint8_t* path, uint8_t path_len, uin
       return;
     }
     packet->path_len = Packet::copyPath(packet->path, path, path_len);
+    if (packet->_tx_cr == 0 && packet->getPathHashCount() > 0) {
+      packet->_tx_cr = selectCodingRateForPeer(packet->path, packet->getPathHashSize());
+    }
     if (packet->getPayloadType() == PAYLOAD_TYPE_PATH) {
       pri = 1;   // slightly less priority
     } else {

@@ -102,7 +102,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   ReplyEchoGuard _reply_echo;
   CommonCLI _cli;
   unsigned long dirty_contacts_expiry;
-  unsigned long next_nonce_persist;
+  unsigned long next_sess_keys_persist;
   uint8_t reply_data[MAX_PACKET_PAYLOAD];
   unsigned long next_push;
   uint16_t _num_posted, _num_post_pushes;
@@ -132,6 +132,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 protected:
   float getAirtimeBudgetFactor() const override {
     return _prefs.airtime_factor;
+  }
+  uint32_t estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr=0) const override {
+    return estimateLoRaAirtimeFor(len_bytes, _prefs.sf, _prefs.bw, tx_cr != 0 ? tx_cr : _prefs.cr);
   }
 
   void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) override;
@@ -208,7 +211,7 @@ public:
     _cli.savePrefs(_fs);
   }
   void onBeforeReboot() override {
-    if (acl.isNonceDirty()) acl.saveNonces();
+    if (acl.isSessionKeysDirty()) acl.saveSessionKeys();
   }
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);

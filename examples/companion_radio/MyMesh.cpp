@@ -174,7 +174,7 @@ void MyMesh::writeContactRespFrame(uint8_t code, const ContactInfo &contact) {
   memcpy(&out_frame[i], contact.id.pub_key, PUB_KEY_SIZE);
   i += PUB_KEY_SIZE;
   out_frame[i++] = contact.type;
-  out_frame[i++] = contact.flags;
+  out_frame[i++] = contact.flags & ~CONTACT_FLAG_AEAD;   // internal, learned from the peer's adverts
   out_frame[i++] = contact.out_path_len;
   memcpy(&out_frame[i], contact.out_path, MAX_PATH_SIZE);
   i += MAX_PATH_SIZE;
@@ -197,7 +197,7 @@ void MyMesh::updateContactFromFrame(ContactInfo &contact, uint32_t& last_mod, co
   memcpy(contact.id.pub_key, &frame[i], PUB_KEY_SIZE);
   i += PUB_KEY_SIZE;
   contact.type = frame[i++];
-  contact.flags = frame[i++];
+  contact.flags = (frame[i++] & ~CONTACT_FLAG_AEAD) | (contact.flags & CONTACT_FLAG_AEAD);  // app can't set/clear AEAD capability
   contact.out_path_len = frame[i++];
   memcpy(contact.out_path, &frame[i], MAX_PATH_SIZE);
   i += MAX_PATH_SIZE;
@@ -282,6 +282,12 @@ float MyMesh::getAirtimeBudgetFactor() const {
   return _prefs.airtime_factor;
 }
 
+#ifndef DISABLE_CR_AIRTIME_ESTIMATE   // without it: the radio driver's estimate, at the configured CR
+uint32_t MyMesh::estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr) const {
+  return estimateLoRaAirtimeFor(len_bytes, _prefs.sf, _prefs.bw, tx_cr != 0 ? tx_cr : _prefs.cr);
+}
+#endif
+
 int MyMesh::getInterferenceThreshold() const {
   return _prefs.interference_threshold;
 }
@@ -295,12 +301,12 @@ int MyMesh::calcRxDelay(float score, uint32_t air_time) const {
 }
 
 uint32_t MyMesh::getRetransmitDelay(const mesh::Packet *packet) {
-  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.tx_delay_factor);
-  return getRNG()->nextInt(0, 5*t + 1);
+  uint32_t tx_airtime_ms = (estimateTxAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2, packet->_tx_cr) * _prefs.tx_delay_factor);
+  return getRNG()->nextInt(0, 5 * tx_airtime_ms + 1);
 }
 uint32_t MyMesh::getDirectRetransmitDelay(const mesh::Packet *packet) {
-  uint32_t t = (_radio->getEstAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2) * _prefs.direct_tx_delay_factor);
-  return getRNG()->nextInt(0, 5*t + 1);
+  uint32_t tx_airtime_ms = (estimateTxAirtimeFor(packet->getPathByteLen() + packet->payload_len + 2, packet->_tx_cr) * _prefs.direct_tx_delay_factor);
+  return getRNG()->nextInt(0, 5 * tx_airtime_ms + 1);
 }
 
 uint8_t MyMesh::getExtraAckTransmitCount() const {
@@ -920,7 +926,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   next_ack_idx = 0;
   sign_data = NULL;
   dirty_contacts_expiry = 0;
-  next_nonce_persist = 0;
+  next_sess_keys_persist = 0;
+  _nonces_loaded = false;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1016,21 +1023,19 @@ void MyMesh::begin() {
 
   _store->cleanOrphanBlobs(this);
 
-  // Load persisted AEAD nonces and apply boot bump if needed
+  // Load persisted AEAD nonce ceilings and session keys
   _store->loadNonces(this);
-  bool dirty_reset = wasDirtyReset(board);
-  finalizeNonceLoad(dirty_reset);
-  if (dirty_reset) saveNonces();  // persist bumped nonces immediately
-  next_nonce_persist = futureMillis(60000);
-
+  _nonces_loaded = true;
 #ifndef DISABLE_SESSION_KEYS
   _store->loadSessionKeys(this);
 #endif
+  next_sess_keys_persist = futureMillis(60000);
 
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
 
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+  setDefaultCR(_prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
 
@@ -1361,6 +1366,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       writeOKFrame();
     } else {
       ContactInfo contact;
+      contact.flags = 0;
       updateContactFromFrame(contact, last_mod, cmd_frame, len);
       contact.lastmod = last_mod;
       contact.sync_since = 0;
@@ -1475,6 +1481,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       savePrefs();
 
       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+      setDefaultCR(_prefs.cr);
       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
                          (uint32_t)cr);
 
@@ -1540,8 +1547,7 @@ void MyMesh::handleCmdFrame(size_t len) {
     if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
       saveContacts();
     }
-    if (isNonceDirty()) saveNonces();
-    saveSessionKeys();
+    if (isSessionKeysDirty()) saveSessionKeys();
     board.reboot();
   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
     uint8_t reply[11];
@@ -1851,10 +1857,13 @@ void MyMesh::handleCmdFrame(size_t len) {
       memcpy(&auth, &cmd_frame[5], 4);
       auto pkt = createTrace(tag, auth, flags);
       if (pkt) {
+        if ((path_len >> path_sz) > 0) {
+          pkt->_tx_cr = selectCodingRateForPeer(&cmd_frame[10], 1 << path_sz);
+        }
         sendDirect(pkt, &cmd_frame[10], path_len);
 
-        uint32_t t = _radio->getEstAirtimeFor(pkt->payload_len + pkt->path_len + 2);
-        uint32_t est_timeout = calcDirectTimeoutMillisFor(t, path_len >> path_sz);
+        uint32_t tx_airtime_ms = estimateTxAirtimeFor(pkt->payload_len + pkt->path_len + 2, pkt->_tx_cr);
+        uint32_t est_timeout = calcDirectTimeoutMillisFor(tx_airtime_ms, path_len >> path_sz);
 
         out_frame[0] = RESP_CODE_SENT;
         out_frame[1] = 0;
@@ -2608,8 +2617,7 @@ void MyMesh::checkCLIRescueCmd() {
       }
 #endif
     } else if (strcmp(cli_command, "reboot") == 0) {
-      if (isNonceDirty()) saveNonces();
-      saveSessionKeys();
+      if (isSessionKeysDirty()) saveSessionKeys();
       board.reboot();  // doesn't return
     } else {
       Serial.println("  Error: unknown command");
@@ -2646,6 +2654,7 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+#ifndef DISABLE_SESSION_KEYS
 bool MyMesh::isSessionKeyInRAM(const uint8_t* pub_key_prefix) {
   return isSessionKeyInRAMPool(pub_key_prefix);
 }
@@ -2653,6 +2662,7 @@ bool MyMesh::isSessionKeyInRAM(const uint8_t* pub_key_prefix) {
 bool MyMesh::isSessionKeyRemoved(const uint8_t* pub_key_prefix) {
   return isSessionKeyRemovedFromPool(pub_key_prefix);
 }
+#endif
 
 void MyMesh::loop() {
   BaseChatMesh::loop();
@@ -2674,15 +2684,12 @@ void MyMesh::loop() {
     dirty_contacts_expiry = 0;
   }
 
-  // periodic AEAD nonce and session key persistence
-  if (next_nonce_persist && millisHasNowPassed(next_nonce_persist)) {
-    if (isNonceDirty()) {
-      saveNonces();
-    }
+  // persist session key removals (nonces are written as they are reserved, see NONCE_RESERVE)
+  if (next_sess_keys_persist && millisHasNowPassed(next_sess_keys_persist)) {
     if (isSessionKeysDirty()) {
       saveSessionKeys();
     }
-    next_nonce_persist = futureMillis(60000);
+    next_sess_keys_persist = futureMillis(60000);
   }
 }
 

@@ -14,8 +14,37 @@ static File openWrite(FILESYSTEM* _fs, const char* filename) {
   #endif
 }
 
+static File openRead(FILESYSTEM* fs, const char* filename) {
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  return fs->open(filename, FILE_O_READ);
+#elif defined(RP2040_PLATFORM)
+  return fs->open(filename, "r");
+#else
+  return fs->open(filename, "r", false);
+#endif
+}
+
+// The nonce and session key files are replaced by writing a '.tmp' file and renaming it, so a power cut
+// during a save can't lose the previous contents. If the rename didn't happen, the '.tmp' file is used.
+static bool replaceFile(FILESYSTEM* fs, const char* tmp_name, const char* filename) {
+  fs->remove(filename);   // SPIFFS won't rename over an existing file
+  return fs->rename(tmp_name, filename);
+}
+
+// finish an interrupted replaceFile(), must be called before the '.tmp' file is overwritten
+static void recoverFile(FILESYSTEM* fs, const char* tmp_name, const char* filename) {
+  if (!fs->exists(filename) && fs->exists(tmp_name)) fs->rename(tmp_name, filename);
+}
+
+static File openReadOrTmp(FILESYSTEM* fs, const char* filename, const char* tmp_name) {
+  File file = openRead(fs, filename);
+  if (!file) file = openRead(fs, tmp_name);
+  return file;
+}
+
 void ClientACL::load(FILESYSTEM* fs, const mesh::LocalIdentity& self_id) {
   _fs = fs;
+  _self_pub = self_id.pub_key;
   num_clients = 0;
   if (_fs->exists("/s_contacts")) {
   #if defined(RP2040_PLATFORM)
@@ -127,93 +156,106 @@ ClientInfo* ClientACL::putClient(const mesh::Identity& id, uint8_t init_perms, b
   c->shared_login = shared_login;
   c->id = id;
   c->out_path_len = OUT_PATH_UNKNOWN;
-  if (_rng) {
+  // The shared secret with a client never changes, so if it was here before (evicted, or a guest from before
+  // a reboot) its nonces must continue from where they were. Only an unknown client gets a random start.
+  if (!loadNonceFromFlash(id.pub_key, &c->aead_nonce) && _rng) {
     c->aead_nonce = (uint16_t)_rng->nextInt(NONCE_INITIAL_MIN, NONCE_INITIAL_MAX + 1);
   }
-  nonce_at_last_persist[idx] = c->aead_nonce;
+  nonce_ceiling[idx] = c->aead_nonce;
   return c;
 }
 
 uint16_t ClientACL::nextAeadNonceFor(const ClientInfo& client) {
-  uint16_t nonce = client.nextAeadNonce();
-  if (nonce != 0) {
-    int idx = &client - clients;
-    if (idx >= 0 && idx < num_clients &&
-        (uint16_t)(client.aead_nonce - nonce_at_last_persist[idx]) >= NONCE_PERSIST_INTERVAL) {
-      nonce_dirty = true;
+  int idx = &client - clients;
+  if (idx < 0 || idx >= num_clients) return 0;
+  if (!(client.flags & CONTACT_FLAG_AEAD)) return 0;   // use ECB
+
+  uint8_t step = aeadNonceStep(client.aead_nonce, _self_pub, client.id.pub_key);
+  if (client.aead_nonce > 0xFFFF - step) {   // exhausted (use ECB)
+    client.aead_nonce = 0xFFFF;
+    return 0;
+  }
+  if ((uint32_t)client.aead_nonce + step > nonce_ceiling[idx]) {   // next nonce is not covered by flash yet, reserve some more
+    uint16_t prev = nonce_ceiling[idx];
+    nonce_ceiling[idx] = (client.aead_nonce > 0xFFFF - NONCE_RESERVE) ? 0xFFFF : client.aead_nonce + NONCE_RESERVE;
+    if (!saveNonces()) {
+      nonce_ceiling[idx] = prev;
+      return 0;
     }
   }
-  return nonce;
+  client.aead_nonce += step;
+  return client.aead_nonce;
+}
+
+bool ClientACL::loadNonceFromFlash(const uint8_t* prefix, uint16_t* nonce) {
+  if (!_fs) return false;
+  File file = openReadOrTmp(_fs, "/s_nonces2", "/s_nonces2.tmp");
+  if (!file) return false;
+  bool found = false;
+  uint8_t rec[NONCE_RECORD_SIZE];
+  while (!found && file.read(rec, NONCE_RECORD_SIZE) == NONCE_RECORD_SIZE) {
+    found = (memcmp(rec, prefix, PEER_KEY_PREFIX_SIZE) == 0);
+  }
+  file.close();
+  if (found) memcpy(nonce, &rec[PEER_KEY_PREFIX_SIZE], 2);
+  return found;
 }
 
 void ClientACL::loadNonces() {
   if (!_fs) return;
-#if defined(RP2040_PLATFORM)
-  File file = _fs->open("/s_nonces", "r");
-#elif defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
-  File file = _fs->open("/s_nonces", FILE_O_READ);
-#else
-  File file = _fs->open("/s_nonces", "r", false);
-#endif
+  if (_fs->exists("/s_nonces")) _fs->remove("/s_nonces");         // files from test builds, with 4 byte key prefixes
+  if (_fs->exists("/s_sess_keys")) _fs->remove("/s_sess_keys");
+
+  File file = openReadOrTmp(_fs, "/s_nonces2", "/s_nonces2.tmp");
   if (file) {
-    uint8_t rec[6];  // 4-byte pub_key prefix + 2-byte nonce
-    while (file.read(rec, 6) == 6) {
+    uint8_t rec[NONCE_RECORD_SIZE];
+    while (file.read(rec, NONCE_RECORD_SIZE) == NONCE_RECORD_SIZE) {
       uint16_t nonce;
-      memcpy(&nonce, &rec[4], 2);
+      memcpy(&nonce, &rec[PEER_KEY_PREFIX_SIZE], 2);
       for (int i = 0; i < num_clients; i++) {
-        if (memcmp(clients[i].id.pub_key, rec, 4) == 0) {
-          clients[i].aead_nonce = nonce;
+        if (memcmp(clients[i].id.pub_key, rec, PEER_KEY_PREFIX_SIZE) == 0) {
+          clients[i].aead_nonce = nonce;   // continue from the ceiling, lower values may have been used
           break;
         }
       }
     }
     file.close();
   }
-}
-
-void ClientACL::saveNonces() {
-  if (!_fs) return;
-  File file = openWrite(_fs, "/s_nonces");
-  if (file) {
-    for (int i = 0; i < num_clients; i++) {
-      file.write(clients[i].id.pub_key, 4);
-      file.write((uint8_t*)&clients[i].aead_nonce, 2);
-      nonce_at_last_persist[i] = clients[i].aead_nonce;
-    }
-    file.close();
-    nonce_dirty = false;
-  }
-}
-
-void ClientACL::finalizeNonceLoad(bool needs_bump) {
   for (int i = 0; i < num_clients; i++) {
-    if (needs_bump) {
-      uint16_t old = clients[i].aead_nonce;
-      clients[i].aead_nonce += NONCE_BOOT_BUMP;
-      if (clients[i].aead_nonce == 0) clients[i].aead_nonce = 1;
-      if (clients[i].aead_nonce < old) {
-        MESH_DEBUG_PRINTLN("AEAD nonce wrapped after boot bump for client: %02x%02x%02x%02x",
-          clients[i].id.pub_key[0], clients[i].id.pub_key[1],
-          clients[i].id.pub_key[2], clients[i].id.pub_key[3]);
-      }
+    if (clients[i].aead_nonce == 0 && _rng) {   // nothing in flash for this client
+      clients[i].aead_nonce = (uint16_t)_rng->nextInt(NONCE_INITIAL_MIN, NONCE_INITIAL_MAX + 1);
     }
-    nonce_at_last_persist[i] = clients[i].aead_nonce;
+    nonce_ceiling[i] = clients[i].aead_nonce;
   }
-  nonce_dirty = false;
+}
 
-  // Apply boot bump to session key nonces too
-  if (needs_bump) {
-    for (int i = 0; i < session_keys.getCount(); i++) {
-      auto entry = session_keys.getByIdx(i);
-      if (entry && (entry->state == SESSION_STATE_ACTIVE || entry->state == SESSION_STATE_DUAL_DECODE)) {
-        uint16_t old_nonce = entry->nonce;
-        entry->nonce += NONCE_BOOT_BUMP;
-        if (entry->nonce <= old_nonce) {
-          entry->nonce = 65535;  // wrapped — force exhaustion so renegotiation happens
-        }
-      }
-    }
+bool ClientACL::saveNonces() {
+  if (!_fs) return false;
+  recoverFile(_fs, "/s_nonces2.tmp", "/s_nonces2");
+  File file = openWrite(_fs, "/s_nonces2.tmp");
+  if (!file) return false;
+
+  bool success = true;
+  for (int i = 0; success && i < num_clients; i++) {
+    uint8_t rec[NONCE_RECORD_SIZE];
+    memcpy(rec, clients[i].id.pub_key, PEER_KEY_PREFIX_SIZE);
+    memcpy(&rec[PEER_KEY_PREFIX_SIZE], &nonce_ceiling[i], 2);
+    success = (file.write(rec, NONCE_RECORD_SIZE) == NONCE_RECORD_SIZE);
   }
+  // keep the records of clients that are no longer in the table (most recently forgotten come first)
+  File old = openRead(_fs, "/s_nonces2");
+  if (old) {
+    uint8_t rec[NONCE_RECORD_SIZE];
+    int num_kept = 0;
+    while (success && num_kept < NONCE_MAX_ORPHANS && old.read(rec, NONCE_RECORD_SIZE) == NONCE_RECORD_SIZE) {
+      if (getClient(rec, PEER_KEY_PREFIX_SIZE)) continue;
+      success = (file.write(rec, NONCE_RECORD_SIZE) == NONCE_RECORD_SIZE);
+      num_kept++;
+    }
+    old.close();
+  }
+  file.close();
+  return success && replaceFile(_fs, "/s_nonces2.tmp", "/s_nonces2");
 }
 
 bool ClientACL::applyPermissions(const mesh::LocalIdentity& self_id, const uint8_t* pubkey, int key_len, uint8_t perms) {
@@ -229,7 +271,7 @@ bool ClientACL::applyPermissions(const mesh::LocalIdentity& self_id, const uint8
     int i = c - clients;
     while (i < num_clients) {
       clients[i] = clients[i + 1];
-      nonce_at_last_persist[i] = nonce_at_last_persist[i + 1];
+      nonce_ceiling[i] = nonce_ceiling[i + 1];
       i++;
     }
     memset(&clients[num_clients], 0, sizeof(ClientInfo));
@@ -249,7 +291,12 @@ bool ClientACL::applyPermissions(const mesh::LocalIdentity& self_id, const uint8
 
 // --- Session key support (Phase 2) ---
 
-int ClientACL::handleSessionKeyInit(const ClientInfo* client, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf, mesh::RNG* rng) {
+int ClientACL::handleSessionKeyInit(const ClientInfo* client, uint32_t sender_timestamp, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf, mesh::RNG* rng) {
+  auto existing = findSessionKey(client->id.pub_key);
+  // a replayed INIT would make us switch to a key the client doesn't have
+  // (the caller's own timestamp check doesn't survive a reboot, and not every caller rejects an equal timestamp)
+  if (existing && sender_timestamp <= existing->last_init_timestamp) return 0;
+
   // 1. Generate ephemeral keypair B
   uint8_t seed[SEED_SIZE];
   rng->random(seed, SEED_SIZE);
@@ -273,20 +320,15 @@ int ClientACL::handleSessionKeyInit(const ClientInfo* client, const uint8_t* eph
   }
   memset(ephemeral_secret, 0, PUB_KEY_SIZE);
 
-  // 4. Store in pool (dual-decode: new key active, old key still valid)
+  // 4. Store in pool (new key active; a confirmed old key, if any, stays valid for decode)
   auto entry = allocateSessionKey(client->id.pub_key);
   if (!entry) {
     memset(new_session_key, 0, SESSION_KEY_SIZE);
     return 0;
   }
 
-  if (entry->state == SESSION_STATE_ACTIVE || entry->state == SESSION_STATE_DUAL_DECODE) {
-    memcpy(entry->prev_session_key, entry->session_key, SESSION_KEY_SIZE);
-  }
-  memcpy(entry->session_key, new_session_key, SESSION_KEY_SIZE);
-  entry->nonce = 1;
-  entry->state = SESSION_STATE_DUAL_DECODE;
-  entry->sends_since_last_recv = 0;
+  entry->installNewKey(new_session_key);
+  entry->last_init_timestamp = sender_timestamp;
   memset(new_session_key, 0, SESSION_KEY_SIZE);
 
   // 5. Persist immediately
@@ -313,28 +355,42 @@ const uint8_t* ClientACL::getPrevSessionKey(const uint8_t* pub_key) {
   return nullptr;
 }
 
-const uint8_t* ClientACL::getEncryptionKey(const ClientInfo& client) {
+// Returns the session key entry to encrypt with, or NULL if the static secret should be used.
+// With 'reserve', makes sure the next nonce is covered by flash first.
+SessionKeyEntry* ClientACL::usableSessionKey(const ClientInfo& client, bool reserve) {
   auto entry = findSessionKey(client.id.pub_key);
-  if (entry && (entry->state == SESSION_STATE_ACTIVE || entry->state == SESSION_STATE_DUAL_DECODE)
-      && entry->sends_since_last_recv < SESSION_KEY_STALE_THRESHOLD
-      && entry->nonce < 65535) {
-    return entry->session_key;
+  if (!entry) return nullptr;
+  uint8_t step = aeadNonceStep(entry->nonce, _self_pub, client.id.pub_key);
+  if (entry->nonce > 0xFFFF - step) entry->nonce = 0xFFFF;   // exhausted
+  if ((entry->state != SESSION_STATE_ACTIVE && entry->state != SESSION_STATE_DUAL_DECODE)
+      || entry->sends_since_last_recv >= SESSION_KEY_STALE_THRESHOLD
+      || entry->nonce >= 65535) {
+    return nullptr;
   }
-  return client.shared_secret;
+  if (reserve) {
+    uint16_t prev = entry->nonce_ceiling;
+    if (entry->needsReserve(step) && !saveSessionKeys()) entry->nonce_ceiling = prev;
+  }
+  return entry->hasReserved(step) ? entry : nullptr;
+}
+
+// NOTE: always call this BEFORE getEncryptionNonce(). This reserves the nonce, that one consumes it.
+const uint8_t* ClientACL::getEncryptionKey(const ClientInfo& client) {
+  auto entry = usableSessionKey(client, true);
+  return entry ? entry->session_key : client.shared_secret;
 }
 
 uint16_t ClientACL::getEncryptionNonce(const ClientInfo& client) {
-  auto entry = findSessionKey(client.id.pub_key);
-  if (entry && (entry->state == SESSION_STATE_ACTIVE || entry->state == SESSION_STATE_DUAL_DECODE)
-      && entry->sends_since_last_recv < SESSION_KEY_STALE_THRESHOLD
-      && entry->nonce < 65535) {
-    ++entry->nonce;
+  auto entry = usableSessionKey(client, false);
+  if (entry) {
+    entry->nonce += aeadNonceStep(entry->nonce, _self_pub, client.id.pub_key);
     if (entry->sends_since_last_recv < 255) entry->sends_since_last_recv++;
-    _session_keys_dirty = true;
     return entry->nonce;
   }
+  entry = findSessionKey(client.id.pub_key);
   // Progressive fallback: keep incrementing counter even when not using session key
-  if (entry && entry->sends_since_last_recv < 255) {
+  // (not for a key that has simply run out of nonces: that says nothing about whether the client is still there)
+  if (entry && entry->nonce < 0xFFFF && entry->sends_since_last_recv < 255) {
     entry->sends_since_last_recv++;
     if (entry->sends_since_last_recv >= SESSION_KEY_ABANDON_THRESHOLD) {
       int idx = &client - clients;
@@ -403,62 +459,33 @@ uint16_t ClientACL::peerEncryptionNonce(int peer_idx, const int* matching_indexe
 
 // --- Flash-backed session key wrappers ---
 
-static File openReadACL(FILESYSTEM* fs, const char* filename) {
-#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
-  return fs->open(filename, FILE_O_READ);
-#elif defined(RP2040_PLATFORM)
-  return fs->open(filename, "r");
-#else
-  return fs->open(filename, "r", false);
-#endif
-}
-
-bool ClientACL::loadSessionKeyRecordFromFlash(const uint8_t* prefix,
-    uint8_t* flags, uint16_t* nonce, uint8_t* session_key, uint8_t* prev_session_key) {
+bool ClientACL::loadSessionKeyRecordFromFlash(const uint8_t* prefix, uint8_t* rec) {
   if (!_fs) return false;
-  File f = openReadACL(_fs, "/s_sess_keys");
+  File f = openReadOrTmp(_fs, "/s_sess_keys2", "/s_sess_keys2.tmp");
   if (!f) return false;
-  while (true) {
-    uint8_t rec[SESSION_KEY_RECORD_MIN_SIZE];
-    if (f.read(rec, SESSION_KEY_RECORD_MIN_SIZE) != SESSION_KEY_RECORD_MIN_SIZE) break;
-    uint8_t rec_flags = rec[4];
-    bool has_prev = (rec_flags & SESSION_FLAG_PREV_VALID);
-    if (memcmp(rec, prefix, 4) == 0) {
-      *flags = rec_flags;
-      memcpy(nonce, &rec[5], 2);
-      memcpy(session_key, &rec[7], SESSION_KEY_SIZE);
-      if (has_prev) {
-        if (f.read(prev_session_key, SESSION_KEY_SIZE) != SESSION_KEY_SIZE) break;
-      } else {
-        memset(prev_session_key, 0, SESSION_KEY_SIZE);
-      }
-      f.close();
-      return true;
-    }
-    // Skip prev_key if present
-    if (has_prev) {
-      uint8_t skip[SESSION_KEY_SIZE];
-      if (f.read(skip, SESSION_KEY_SIZE) != SESSION_KEY_SIZE) break;
-    }
+  bool found = false;
+  while (!found && readSessionKeyRecord(f, rec) > 0) {
+    found = (memcmp(rec, prefix, PEER_KEY_PREFIX_SIZE) == 0);
   }
   f.close();
-  return false;
+  return found;
 }
 
 SessionKeyEntry* ClientACL::findSessionKey(const uint8_t* pub_key) {
   auto entry = session_keys.findByPrefix(pub_key);
   if (entry) return entry;
 
-  // Cache miss — try flash
-  uint8_t flags; uint16_t nonce;
-  uint8_t sk[SESSION_KEY_SIZE], psk[SESSION_KEY_SIZE];
-  if (!loadSessionKeyRecordFromFlash(pub_key, &flags, &nonce, sk, psk)) return nullptr;
+  // Cache miss — try flash, but only if there can be more in flash than in RAM. Most peers have no session
+  // key at all, and this is called for every packet sent to, and every candidate sender of, such a peer.
+  if (!session_keys.mayBeInFlash()) return nullptr;
+  uint8_t rec[SESSION_KEY_RECORD_SIZE];
+  if (!loadSessionKeyRecordFromFlash(pub_key, rec)) return nullptr;
 
   // Save dirty evictee before overwriting
   if (session_keys.isFull() && _session_keys_dirty) {
     saveSessionKeys();
   }
-  session_keys.applyLoaded(pub_key, flags, nonce, sk, psk);
+  session_keys.applyRecord(rec);
   return session_keys.findByPrefix(pub_key);
 }
 
@@ -480,86 +507,58 @@ void ClientACL::removeSessionKey(const uint8_t* pub_key) {
 
 void ClientACL::loadSessionKeys() {
   if (!_fs) return;
-  File file = openReadACL(_fs, "/s_sess_keys");
+  File file = openReadOrTmp(_fs, "/s_sess_keys2", "/s_sess_keys2.tmp");
   if (!file) return;
-  while (true) {
-    uint8_t rec[SESSION_KEY_RECORD_MIN_SIZE];
-    if (file.read(rec, SESSION_KEY_RECORD_MIN_SIZE) != SESSION_KEY_RECORD_MIN_SIZE) break;
-    uint8_t flags = rec[4];
-    uint16_t nonce;
-    memcpy(&nonce, &rec[5], 2);
-    uint8_t prev_key[SESSION_KEY_SIZE];
-    if (flags & SESSION_FLAG_PREV_VALID) {
-      if (file.read(prev_key, SESSION_KEY_SIZE) != SESSION_KEY_SIZE) break;
-    } else {
-      memset(prev_key, 0, SESSION_KEY_SIZE);
-    }
-    session_keys.applyLoaded(rec, flags, nonce, &rec[7], prev_key);
+  uint8_t rec[SESSION_KEY_RECORD_SIZE];
+  while (readSessionKeyRecord(file, rec) > 0) {
+    session_keys.applyRecord(rec);
   }
   file.close();
 }
 
-void ClientACL::saveSessionKeys() {
-  if (!_fs) return;
+// Merges the records in flash (for peers not in the RAM pool) with the RAM pool, one record at a time.
+bool ClientACL::saveSessionKeys() {
+  if (!_fs) return false;
+  uint8_t rec[SESSION_KEY_RECORD_SIZE];
+  int len;
+  recoverFile(_fs, "/s_sess_keys2.tmp", "/s_sess_keys2");
 
-  // 1. Read old flash file into buffer (variable-length records)
-  // heap, not stack: ~3.4KB is too large for the nRF52 loop stack
-  const int old_cap = MAX_SESSION_KEYS_FLASH * SESSION_KEY_RECORD_SIZE;
-  uint8_t* old_buf = (uint8_t*)malloc(old_cap);
-  if (!old_buf) return;
-  int old_len = 0;
-  File rf = openReadACL(_fs, "/s_sess_keys");
+  // 1. count what will be written, so the oldest flash-only records can be dropped at the cap
+  int total = 0;
+  for (int i = 0; i < session_keys.getCount(); i++) {
+    if (session_keys.encodeRecord(i, rec) > 0) total++;
+  }
+  File rf = openRead(_fs, "/s_sess_keys2");
   if (rf) {
-    while (true) {
-      if (old_len + SESSION_KEY_RECORD_MIN_SIZE > old_cap) break;
-      if (rf.read(&old_buf[old_len], SESSION_KEY_RECORD_MIN_SIZE) != SESSION_KEY_RECORD_MIN_SIZE) break;
-      uint8_t flags = old_buf[old_len + 4];
-      int rec_len = SESSION_KEY_RECORD_MIN_SIZE;
-      if (flags & SESSION_FLAG_PREV_VALID) {
-        if (old_len + SESSION_KEY_RECORD_SIZE > old_cap) break;
-        if (rf.read(&old_buf[old_len + SESSION_KEY_RECORD_MIN_SIZE], SESSION_KEY_SIZE) != SESSION_KEY_SIZE) break;
-        rec_len = SESSION_KEY_RECORD_SIZE;
-      }
-      old_len += rec_len;
+    while (readSessionKeyRecord(rf, rec) > 0) {
+      if (!session_keys.hasPrefix(rec) && !session_keys.isRemoved(rec)) total++;
     }
     rf.close();
   }
+  int num_to_drop = total - MAX_SESSION_KEYS_FLASH;
 
-  // 2. Write merged file
-  File wf = openWrite(_fs, "/s_sess_keys");
-  if (!wf) { free(old_buf); return; }
-
-  // Write kept old records (variable-length)
-  int pos = 0;
-  while (pos + SESSION_KEY_RECORD_MIN_SIZE <= old_len) {
-    uint8_t* rec = &old_buf[pos];
-    uint8_t flags = rec[4];
-    int rec_len = (flags & SESSION_FLAG_PREV_VALID) ? SESSION_KEY_RECORD_SIZE : SESSION_KEY_RECORD_MIN_SIZE;
-    if (pos + rec_len > old_len) break;
-    if (!session_keys.hasPrefix(rec) && !session_keys.isRemoved(rec)) {
-      wf.write(rec, rec_len);
+  // 2. write merged file: kept flash-only records first, then the RAM pool
+  File wf = openWrite(_fs, "/s_sess_keys2.tmp");
+  if (!wf) return false;
+  bool success = true;
+  rf = openRead(_fs, "/s_sess_keys2");
+  if (rf) {
+    while (success && (len = readSessionKeyRecord(rf, rec)) > 0) {
+      if (session_keys.hasPrefix(rec) || session_keys.isRemoved(rec)) continue;
+      if (num_to_drop-- > 0) continue;
+      success = (wf.write(rec, len) == len);
     }
-    pos += rec_len;
+    rf.close();
   }
-  // Write current RAM entries (variable-length)
-  for (int i = 0; i < session_keys.getCount(); i++) {
-    uint8_t pub_key_prefix[4];
-    uint8_t flags;
-    uint16_t nonce;
-    uint8_t session_key[SESSION_KEY_SIZE];
-    uint8_t prev_session_key[SESSION_KEY_SIZE];
-    if (session_keys.getEntryForSave(i, pub_key_prefix, &flags, &nonce, session_key, prev_session_key)) {
-      wf.write(pub_key_prefix, 4);
-      wf.write(&flags, 1);
-      wf.write((uint8_t*)&nonce, 2);
-      wf.write(session_key, SESSION_KEY_SIZE);
-      if (flags & SESSION_FLAG_PREV_VALID) {
-        wf.write(prev_session_key, SESSION_KEY_SIZE);
-      }
-    }
+  for (int i = 0; success && i < session_keys.getCount(); i++) {
+    len = session_keys.encodeRecord(i, rec);
+    if (len > 0) success = (wf.write(rec, len) == len);
   }
   wf.close();
+  memset(rec, 0, sizeof(rec));
+  if (!success || !replaceFile(_fs, "/s_sess_keys2.tmp", "/s_sess_keys2")) return false;
+
   _session_keys_dirty = false;
   session_keys.clearRemoved();
-  free(old_buf);
+  return true;
 }

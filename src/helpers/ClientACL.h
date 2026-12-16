@@ -17,7 +17,7 @@ struct ClientInfo {
   mesh::Identity id;
   uint8_t permissions;
   uint8_t flags;                    // transient — includes CONTACT_FLAG_AEAD
-  mutable uint16_t aead_nonce;      // transient — per-peer nonce counter
+  mutable uint16_t aead_nonce;      // last used per-peer AEAD nonce (persisted in /s_nonces). 0xFFFF = exhausted
   uint8_t out_path_len;
   uint8_t out_path[MAX_PATH_SIZE];
   uint8_t shared_secret[PUB_KEY_SIZE];
@@ -43,13 +43,6 @@ struct ClientInfo {
     } sensor;
   } extra;
 
-  uint16_t nextAeadNonce() const {
-    if (flags & CONTACT_FLAG_AEAD) {
-      if (++aead_nonce == 0) ++aead_nonce;  // skip 0 (means ECB)
-      return aead_nonce;
-    }
-    return 0;
-  }
   bool isAdmin() const { return (permissions & PERM_ACL_ROLE_MASK) == PERM_ACL_ADMIN; }
 };
 
@@ -62,11 +55,11 @@ class ClientACL {
   ClientInfo clients[MAX_CLIENTS];
   int num_clients;
 
-  // Nonce persistence state (parallel to clients[])
-  uint16_t nonce_at_last_persist[MAX_CLIENTS];
-  bool nonce_dirty;
+  // Nonce persistence state (parallel to clients[]): highest nonce covered by what's in flash
+  uint16_t nonce_ceiling[MAX_CLIENTS];
   bool _session_keys_dirty;
   mesh::RNG* _rng;
+  const uint8_t* _self_pub;   // our own public key (set by load())
 
   // Session key pool (Phase 2)
   SessionKeyPool session_keys;
@@ -74,11 +67,11 @@ class ClientACL {
 public:
   ClientACL() {
     memset(clients, 0, sizeof(clients));
-    memset(nonce_at_last_persist, 0, sizeof(nonce_at_last_persist));
+    memset(nonce_ceiling, 0, sizeof(nonce_ceiling));
     num_clients = 0;
-    nonce_dirty = false;
     _session_keys_dirty = false;
     _rng = NULL;
+    _self_pub = NULL;
   }
   void load(FILESYSTEM* _fs, const mesh::LocalIdentity& self_id);
   void save(FILESYSTEM* _fs, bool (*filter)(ClientInfo*)=NULL);
@@ -95,17 +88,11 @@ public:
   // AEAD nonce persistence
   void setRNG(mesh::RNG* rng) { _rng = rng; }
   uint16_t nextAeadNonceFor(const ClientInfo& client);
-  void loadNonces();
-  void saveNonces();
-  void finalizeNonceLoad(bool needs_bump);
-  bool isNonceDirty() const { return nonce_dirty; }
-  void clearNonceDirty() {
-    for (int i = 0; i < num_clients; i++) nonce_at_last_persist[i] = clients[i].aead_nonce;
-    nonce_dirty = false;
-  }
+  void loadNonces();   // call after load() and setRNG()
+  bool saveNonces();
 
   // Session key support (Phase 2)
-  int handleSessionKeyInit(const ClientInfo* client, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf, mesh::RNG* rng);
+  int handleSessionKeyInit(const ClientInfo* client, uint32_t sender_timestamp, const uint8_t* ephemeral_pub_A, uint8_t* reply_buf, mesh::RNG* rng);
   const uint8_t* getSessionKey(const uint8_t* pub_key);
   const uint8_t* getPrevSessionKey(const uint8_t* pub_key);
   const uint8_t* getEncryptionKey(const ClientInfo& client);
@@ -113,15 +100,16 @@ public:
   void onSessionConfirmed(const uint8_t* pub_key);
   bool isSessionKeysDirty() const { return _session_keys_dirty; }
   void loadSessionKeys();
-  void saveSessionKeys();
+  bool saveSessionKeys();
 
 private:
   // Flash-backed session key wrappers
   SessionKeyEntry* findSessionKey(const uint8_t* pub_key);
+  SessionKeyEntry* usableSessionKey(const ClientInfo& client, bool reserve);
   SessionKeyEntry* allocateSessionKey(const uint8_t* pub_key);
   void removeSessionKey(const uint8_t* pub_key);
-  bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix,
-      uint8_t* flags, uint16_t* nonce, uint8_t* session_key, uint8_t* prev_session_key);
+  bool loadNonceFromFlash(const uint8_t* pub_key_prefix, uint16_t* nonce);
+  bool loadSessionKeyRecordFromFlash(const uint8_t* pub_key_prefix, uint8_t* rec);  // rec: SESSION_KEY_RECORD_SIZE
 
 public:
 

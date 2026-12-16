@@ -101,7 +101,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   unsigned long pending_discover_until;
   bool region_load_active;
   unsigned long dirty_contacts_expiry;
-  unsigned long next_nonce_persist;
+  unsigned long next_sess_keys_persist;
 #if MAX_NEIGHBOURS
   NeighbourInfo neighbours[MAX_NEIGHBOURS];
 #endif
@@ -135,6 +135,9 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 protected:
   float getAirtimeBudgetFactor() const override {
     return _prefs.airtime_factor;
+  }
+  uint32_t estimateTxAirtimeFor(int len_bytes, uint8_t tx_cr=0) const override {
+    return estimateLoRaAirtimeFor(len_bytes, _prefs.sf, _prefs.bw, tx_cr != 0 ? tx_cr : _prefs.cr);
   }
 
   bool allowPacketForward(const mesh::Packet* packet) override;
@@ -216,7 +219,7 @@ public:
     _cli.savePrefs(_fs);
   }
   void onBeforeReboot() override {
-    if (acl.isNonceDirty()) acl.saveNonces();
+    if (acl.isSessionKeysDirty()) acl.saveSessionKeys();
   }
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
