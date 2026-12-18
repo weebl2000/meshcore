@@ -278,13 +278,13 @@ Best practice is when you set up a new repeater, choose a public key that is not
 
 
 ### 3.7. Q: My repeater may be suffering from deafness due to high power interference near my mesh's frequency, it is not hearing other in-range MeshCore radios. What can I do?
-**A:** This may be due to the SX1262 radio's auto gain control feature. You can use this command to periodically reset its AGC.
+**A:** This may be due to the radio's auto gain control feature. You can use this command to periodically reset the receiver. It applies to companions too, which can also go deaf while still being able to transmit.
 
 `set agc.reset.interval <number>`
 
-The `<number>` unit is in seconds and is incremented by 4. `set agc.reset.interval 4` works well to cure deafness.
+The `<number>` unit is in seconds and is rounded down to a multiple of 4. The default is 0 (disabled). `set agc.reset.interval 4` works well to cure deafness on repeaters; for companions `32` has been suggested (#2868). Companion firmware accepts this command through the [Companion CLI](./companion_cli.md) since v1.18.
 
-This is a low-cost operation (a few milliseconds). The reset performs a warm sleep to power down the radio's analog frontend, recalibrates all blocks (ADC, PLL, image rejection, oscillators), and resets the noise floor tracking. See `RadioLibWrapper::resetAGC()` in `RadioLibWrappers.cpp`.
+The reset is skipped while a packet is being received. On SX126x and LR11x0 radios it puts the chip through a warm sleep and recalibration (ADC, PLL, image rejection, oscillators), then restarts receive, so the radio does not listen for a short moment (a few milliseconds) at each reset. See `RadioLibWrapper::resetAGC()` in `RadioLibWrappers.cpp`.
 
 
 ### 3.8. Q: How do I make my repeater an observer on the mesh?
