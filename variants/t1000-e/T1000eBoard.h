@@ -45,6 +45,8 @@ public:
         digitalWrite(GPS_SLEEP_INT, LOW);
         digitalWrite(GPS_RTC_INT, LOW);
         digitalWrite(GPS_EN, LOW);
+        pinMode(GPS_RESETB, OUTPUT);  // replaces the pull-up, which would leak into the unpowered GPS
+        digitalWrite(GPS_RESETB, LOW);
     #endif
   }
 
