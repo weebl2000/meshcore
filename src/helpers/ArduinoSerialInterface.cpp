@@ -33,7 +33,9 @@ bool ArduinoSerialInterface::isWriteBusy() const {
   // Pace callers (e.g. the contact iterator in MyMesh::checkSerialInterface)
   // so we don't blow past the 256-byte TinyUSB CDC TX FIFO. A worst-case
   // frame is MAX_FRAME_SIZE + 3 header bytes.
-  return _serial->availableForWrite() < MAX_FRAME_SIZE + 3;
+  // A closed port never drains its FIFO, so it must not count as busy: that would
+  // stall the iterator on the other interfaces too.
+  return isConnected() && _serial->availableForWrite() < MAX_FRAME_SIZE + 3;
 #else
   // UART-backed TX rings on other platforms are often smaller than a single
   // frame (RP2040: 32 B, STM32: 64 B), so this threshold would stall the
