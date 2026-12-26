@@ -6,7 +6,7 @@
 
 // Magic numbers came from actual testing
 #define BLE_HEALTH_CHECK_INTERVAL  10000  // Advertising watchdog check every 10 seconds
-#define BLE_SECURITY_TIMEOUT_MS    15000  // Max time to wait for pairing/security to complete
+#define BLE_SECURITY_TIMEOUT_MS    60000  // Max time to wait for pairing/security, must leave time to type the PIN
 #define BLE_RETRY_THROTTLE_MS      250    // Throttle retries to 250ms when queue buildup detected
 
 // Connection parameters (units: interval=1.25ms, timeout=10ms)
@@ -371,7 +371,7 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
   // Security timeout: if a connection has been pending pairing for too long, force-disconnect
   // and let the watchdog below restart advertising. This handles the iOS pairing stall case.
   if (_isEnabled && _conn_handle != BLE_CONN_HANDLE_INVALID && !_isDeviceConnected) {
-    if (_conn_pending_since > 0 && (now - _conn_pending_since) >= BLE_SECURITY_TIMEOUT_MS) {
+    if (_conn_pending_since > 0 && (long)(now - _conn_pending_since) >= BLE_SECURITY_TIMEOUT_MS) {
       BLE_DEBUG_PRINTLN("SerialBLEInterface: security timeout, forcing disconnect");
       // Reset _conn_pending_since so we don't call disconnect more than once in a half-connected state
       _conn_pending_since = 0;
