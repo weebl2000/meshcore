@@ -30,20 +30,21 @@ class CustomLR1110 : public LR1110 {
       return state;
     }
 
-    // Two SPI transactions with the status word kept - mirror of the LR2021 helper.
+    // Two SPI transactions with the status kept. Unlike the LR2021, whose replies start with
+    // two status bytes, the LR11x0 reply is [stat1][length][buffer offset].
     int16_t readRxPktLenWithStatus(bool wait, uint8_t* stat, uint16_t* val, uint8_t* off = NULL) {
       int16_t st = mod->SPIwriteStream(RADIOLIB_LR11X0_CMD_GET_RX_BUFFER_STATUS, NULL, 0, wait, false);
       Module::BitWidth_t sw = mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS];
       Module::BitWidth_t cw = mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD];
       mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS] = Module::BITS_0;
       mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD]    = Module::BITS_0;
-      uint8_t buff[4] = { 0 };
+      uint8_t buff[3] = { 0 };
       st = mod->SPIreadStream(RADIOLIB_LRXXXX_CMD_NOP, buff, sizeof(buff), wait, false);
       mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_STATUS] = sw;
       mod->spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD]    = cw;
       if (stat) *stat = buff[0];
-      if (val)  *val  = buff[2];
-      if (off)  *off  = buff[3];
+      if (val)  *val  = buff[1];
+      if (off)  *off  = buff[2];
       return st;
     }
 
