@@ -1272,7 +1272,7 @@ void UITask::loop() {
 #endif
 
 #ifdef AUTO_SHUTDOWN_MILLIVOLTS
-  if (millis_passed(next_batt_chck)) {
+  if (millis_passed(next_batt_chck) && _board->isBattReadSafe(millis())) {  // not during or just after TX (voltage sag)
     uint16_t milliVolts = getBattMilliVolts();
     if (milliVolts > 0 && milliVolts < AUTO_SHUTDOWN_MILLIVOLTS) {
       if(!board.isExternalPowered()) {
