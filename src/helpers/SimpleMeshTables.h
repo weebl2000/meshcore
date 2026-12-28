@@ -95,9 +95,8 @@ public:
     uint8_t* sp = _hashes;
     for (int i = 0; i < MAX_PACKET_HASHES; i++, sp += MAX_HASH_SIZE) {
       if (memcmp(hash, sp, MAX_HASH_SIZE) == 0) {
-        memset(sp, 0, MAX_HASH_SIZE);
+        memset(sp, 0, MAX_HASH_SIZE);   // no break, can be in here more than once
         _last_seen[i] = 0;
-        break;
       }
     }
   }
