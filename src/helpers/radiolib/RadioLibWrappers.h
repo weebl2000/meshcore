@@ -26,6 +26,15 @@ protected:
   uint8_t _cad_last_count, _cad_last_hits;
   uint16_t _cad_probe_interval;
   unsigned long _last_cad_probe;
+  static volatile uint8_t state;
+
+  static constexpr int STATE_IDLE      = 0;
+  static constexpr int STATE_RX        = 1;
+  static constexpr int STATE_TX_WAIT   = 3;
+  static constexpr int STATE_TX_DONE   = 4;
+  static constexpr int STATE_INT_READY = 16;
+
+  static void setFlag(void);   // ISR
 
   void idle();
   void startRecv();

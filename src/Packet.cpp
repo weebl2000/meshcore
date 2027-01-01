@@ -10,6 +10,7 @@ Packet::Packet() {
   payload_len = 0;
   _snr = 0;
   _tx_cr = 0;
+  queued_at = 0;
 }
 
 bool Packet::isValidPathLen(uint8_t path_len) {

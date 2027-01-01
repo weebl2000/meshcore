@@ -121,6 +121,7 @@ typedef uint32_t  DispatcherAction;
 #define ERR_EVENT_CAD_TIMEOUT       (1 << 1)
 #define ERR_EVENT_STARTRX_TIMEOUT   (1 << 2)
 #define ERR_EVENT_WATCHDOG_RESET    (1 << 3)
+#define ERR_EVENT_PKT_EXPIRED       (1 << 4)
 #define ERR_EVENT_DIAG1             (1 << 8)    // role-specific error flag
 
 /**
@@ -138,6 +139,7 @@ class Dispatcher {
   bool  prev_isrecv_mode;
   uint32_t n_sent_flood, n_sent_direct;
   uint32_t n_recv_flood, n_recv_direct;
+  uint32_t n_expired;
   unsigned long tx_budget_ms;
   float tx_budget_carry;
   unsigned long last_budget_update;
@@ -145,6 +147,7 @@ class Dispatcher {
 
   void processRecvPacket(Packet* pkt);
   void updateTxBudget();
+  void expireAgedOutbound();
 
 protected:
   PacketManager* _mgr;
@@ -164,6 +167,7 @@ protected:
     next_floor_calib_time = next_agc_reset_time = 0;
     last_rx_good_time = last_agc_reset_time = 0;
     _err_flags = 0;
+    n_expired = 0;
     radio_nonrx_start = 0;
     prev_isrecv_mode = true;
     tx_budget_ms = 0;
@@ -174,6 +178,13 @@ protected:
   }
 
   virtual DispatcherAction onRecvPacket(Packet* pkt) = 0;
+
+  /**
+   * \brief  Hook invoked when an outbound packet is dropped (e.g. because it
+   *         sat in the TX queue beyond the max age). Sub-classes can use this
+   *         to update dedup tables so a later copy gets another chance.
+   */
+  virtual void onPacketExpired(Packet* pkt) { }
 
   virtual void logRxRaw(float snr, float rssi, const uint8_t raw[], int len) { }   // custom hook
 
@@ -211,9 +222,10 @@ public:
   uint32_t getNumRecvFlood() const { return n_recv_flood; }
   uint32_t getNumRecvDirect() const { return n_recv_direct; }
   void setDefaultCR(uint8_t cr) { _default_cr = cr; }
-
+  uint32_t getNumExpired() const { return n_expired; }
   void resetStats() {
     n_sent_flood = n_sent_direct = n_recv_flood = n_recv_direct = 0;
+    n_expired = 0;
     _err_flags = 0;
   }
 
